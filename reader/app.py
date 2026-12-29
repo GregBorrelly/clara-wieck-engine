@@ -60,13 +60,22 @@ async def read(request: Request):
         data = await upload.read()
         engine_name = str(form.get("engine") or engine_name)
     else:
-        body = await request.json()
-        raw = str(body.get("data") or "")
+        try:
+            body = await request.json()
+        except ValueError:  # JSONDecodeError and UnicodeDecodeError
+            raise HTTPException(400, "the body must be valid JSON") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "the body must be a JSON object")
+        raw = body.get("data")
+        if not isinstance(raw, str):
+            raise HTTPException(400, "data must be a base64 string")
         try:
             data = base64.b64decode(raw.split(",", 1)[-1], validate=False)
-        except ValueError:
+        except ValueError:  # binascii.Error is a ValueError
             raise HTTPException(400, "data must be base64") from None
-        engine_name = str(body.get("engine") or engine_name)
+        if "engine" in body and body["engine"] is not None and not isinstance(body["engine"], str):
+            raise HTTPException(400, "engine must be a string")
+        engine_name = body.get("engine") or engine_name
         want_chords = body.get("chords", True) is not False   # a second reading of the same page can do without
     if not data:
         raise HTTPException(400, "the file is empty")
