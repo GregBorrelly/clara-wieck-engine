@@ -15,6 +15,7 @@ import tempfile
 import threading
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from .engines.base import Engine
 from .engines.homr_engine import HomrEngine
@@ -75,12 +76,19 @@ async def read(request: Request):
     if engine is None:
         raise HTTPException(400, f"unknown engine '{engine_name}'; available: {', '.join(ENGINES) or 'none'}")
 
+    try:
+        out = await run_in_threadpool(_read_all, data, engine, want_chords)
+    except BadUpload as e:
+        raise HTTPException(400, str(e)) from None
+    return {"engine": engine.name, "pages": out}
+
+
+def _read_all(data: bytes, engine: Engine, want_chords: bool) -> list:
+    """All the blocking work of one /read, run in a worker thread so the event loop (and /health) stays free.
+    The lock is taken here, never on the loop; the temp dir lives until the last page is read."""
     with tempfile.TemporaryDirectory() as work:
         from_pdf = is_pdf(data)
-        try:
-            pages = save_pages(data, work)
-        except BadUpload as e:
-            raise HTTPException(400, str(e)) from None
+        pages = save_pages(data, work)
         out = []
         with _lock:
             for i, path in enumerate(pages):
@@ -118,4 +126,4 @@ async def read(request: Request):
                                 "seen": r.systems, "chords": chords, "staves": staves, "barlines": layout.get("barlines") or []})
                 except Exception as e:  # one bad page shouldn't lose the others
                     out.append({"page": i + 1, "error": f"{type(e).__name__}: {e}"[:300]})
-    return {"engine": engine.name, "pages": out}
+    return out
