@@ -15,6 +15,7 @@ import tempfile
 import threading
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from .engines.base import Engine
 from .engines.homr_engine import HomrEngine
@@ -59,13 +60,22 @@ async def read(request: Request):
         data = await upload.read()
         engine_name = str(form.get("engine") or engine_name)
     else:
-        body = await request.json()
-        raw = str(body.get("data") or "")
+        try:
+            body = await request.json()
+        except ValueError:  # JSONDecodeError and UnicodeDecodeError
+            raise HTTPException(400, "the body must be valid JSON") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "the body must be a JSON object")
+        raw = body.get("data")
+        if not isinstance(raw, str):
+            raise HTTPException(400, "data must be a base64 string")
         try:
             data = base64.b64decode(raw.split(",", 1)[-1], validate=False)
-        except ValueError:
+        except ValueError:  # binascii.Error is a ValueError
             raise HTTPException(400, "data must be base64") from None
-        engine_name = str(body.get("engine") or engine_name)
+        if "engine" in body and body["engine"] is not None and not isinstance(body["engine"], str):
+            raise HTTPException(400, "engine must be a string")
+        engine_name = body.get("engine") or engine_name
         want_chords = body.get("chords", True) is not False   # a second reading of the same page can do without
     if not data:
         raise HTTPException(400, "the file is empty")
@@ -75,12 +85,19 @@ async def read(request: Request):
     if engine is None:
         raise HTTPException(400, f"unknown engine '{engine_name}'; available: {', '.join(ENGINES) or 'none'}")
 
+    try:
+        out = await run_in_threadpool(_read_all, data, engine, want_chords)
+    except BadUpload as e:
+        raise HTTPException(400, str(e)) from None
+    return {"engine": engine.name, "pages": out}
+
+
+def _read_all(data: bytes, engine: Engine, want_chords: bool) -> list:
+    """All the blocking work of one /read, run in a worker thread so the event loop (and /health) stays free.
+    The lock is taken here, never on the loop; the temp dir lives until the last page is read."""
     with tempfile.TemporaryDirectory() as work:
         from_pdf = is_pdf(data)
-        try:
-            pages = save_pages(data, work)
-        except BadUpload as e:
-            raise HTTPException(400, str(e)) from None
+        pages = save_pages(data, work)
         out = []
         with _lock:
             for i, path in enumerate(pages):
@@ -118,4 +135,4 @@ async def read(request: Request):
                                 "seen": r.systems, "chords": chords, "staves": staves, "barlines": layout.get("barlines") or []})
                 except Exception as e:  # one bad page shouldn't lose the others
                     out.append({"page": i + 1, "error": f"{type(e).__name__}: {e}"[:300]})
-    return {"engine": engine.name, "pages": out}
+    return out
